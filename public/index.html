@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chat E2EE Node.js/Socket.io</title>
+    <!-- Tải Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Tùy chỉnh thanh cuộn cho đẹp hơn */
+        .chat-container::-webkit-scrollbar,
+        .sidebar::-webkit-scrollbar {
+            width: 8px;
+        }
+        .chat-container::-webkit-scrollbar-thumb,
+        .sidebar::-webkit-scrollbar-thumb {
+            background: #4f46e5;
+            border-radius: 10px;
+        }
+        .chat-container::-webkit-scrollbar-track,
+        .sidebar::-webkit-scrollbar-track {
+            background: #1f2937;
+        }
+        .sidebar-user:hover {
+            background-color: #4f46e5; /* Màu indigo-600 */
+        }
+        /* Đảm bảo chat box luôn cuộn xuống dưới */
+        .chat-container {
+            scroll-behavior: smooth;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white font-sans h-screen flex flex-col">
+
+    <!-- ỨNG DỤNG CHÍNH -->
+    <div class="flex flex-1 overflow-hidden">
+
+        <!-- THANH BÊN (SIDEBAR) - Danh sách người dùng -->
+        <div class="w-1/4 bg-gray-800 flex flex-col p-4 sidebar overflow-y-auto">
+            <h2 class="text-xl font-bold mb-4 text-indigo-400">Người dùng Đang hoạt động</h2>
+            <div class="mb-4 p-3 bg-gray-700 rounded-lg shadow-inner">
+                <p class="text-sm font-semibold">ID Của Bạn:</p>
+                <p id="user-id" class="text-xs break-all text-yellow-400">...</p>
+            </div>
+            <div id="active-users-list" class="flex flex-col space-y-2 flex-1">
+                <p class="text-gray-500 text-sm p-4">Đang tải danh sách...</p>
+            </div>
+        </div>
+
+        <!-- KHUNG CHAT CHÍNH -->
+        <div class="w-3/4 flex flex-col bg-gray-700">
+            <!-- Header Chat -->
+            <div class="p-4 bg-gray-800 shadow-md flex items-center justify-between">
+                <h1 class="text-xl font-bold">Trò chuyện với: <span id="current-chat-partner" class="text-indigo-400">Chọn Người Dùng</span></h1>
+                <p id="e2ee-status" class="text-sm px-3 py-1 rounded-full bg-red-600">CHƯA MÃ HÓA</p>
+            </div>
+
+            <!-- Container Hiển thị Tin nhắn -->
+            <div id="messages" class="flex-1 p-6 space-y-4 overflow-y-auto chat-container">
+                <!-- Tin nhắn sẽ được thêm vào đây bằng JavaScript -->
+                <div class="flex justify-center">
+                    <div class="bg-gray-600 text-gray-200 text-xs py-1 px-3 rounded-lg shadow-md">
+                        Chào mừng! Vui lòng mở cửa sổ ẩn danh để xem người dùng khác.
+                    </div>
+                </div>
+            </div>
+
+            <!-- Ô Nhập liệu (Form) -->
+            <form id="message-input-form" class_="p-4 bg-gray-800 border-t border-gray-700 hidden">
+                <div class="flex space-x-3">
+                    <input type="text" id="message-input" autocomplete="off" placeholder="Nhập tin nhắn (đã mã hóa E2EE)"
+                           class="flex-1 p-3 rounded-lg border border-gray-600 bg-gray-900 text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 transition duration-150">
+                    <button type="submit" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 px-6 rounded-lg shadow-lg transition duration-200">
+                        Gửi
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Tải Socket.io Client -->
+    <script src="/socket.io/socket.io.js"></script>
+    <!-- Tải CryptoJS (Thư viện mã hóa) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
+
+    <script>
+        // --- CẤU HÌNH VÀ BIẾN TRẠNG THÁI ---
+        const socket = io();
+        let userId = '';
+        let currentChatPartnerId = null;
+        let e2eeSharedSecret = null;
+        let rsaKeyPair = null; // Khóa RSA cho E2EE
+        const messagesContainer = document.getElementById('messages');
+
+        // --- 1. CÁC HÀM TIỆN ÍCH UI ---
+
+        /**
+         * Tự động cuộn khung chat xuống dưới cùng
+         */
+        function scrollToBottom() {
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        }
+
+        /**
+         * Thêm tin nhắn vào khung chat
+         * @param {string | null} senderId ID người gửi (null cho tin nhắn hệ thống)
+         * @param {string} text Nội dung tin nhắn (đã giải mã)
+         * @param {string} type 'sent', 'received', hoặc 'system'
+         */
+        function appendMessage(senderId, text, type) {
+            const messageElement = document.createElement('div');
+            messageElement.className = 'flex';
+
+            let bubbleClass = '';
+            let alignmentClass = '';
+            let senderLabel = '';
+
+            // Kiểm tra nếu text bị null hoặc undefined (do lỗi giải mã)
+            if (!text) {
+                text = "[LỖI GIẢI MÃ TIN NHẮN]";
+                bubbleClass = 'bg-red-500 text-white'; // Báo lỗi
+            }
+
+            if (type === 'sent') {
+                bubbleClass = 'bg-indigo-500 text-white';
+                alignmentClass = 'justify-end';
+                senderLabel = 'Bạn';
+            } else if (type === 'received') {
+                bubbleClass = 'bg-gray-600 text-white';
+                alignmentClass = 'justify-start';
+                senderLabel = `User ${senderId}`;
+            } else { // system
+                bubbleClass = 'bg-gray-600 text-gray-300 text-xs';
+                alignmentClass = 'justify-center';
+            }
+
+            if (type !== 'system') {
+                messageElement.innerHTML = `
+                    <div class="${alignmentClass} w-full">
+                        <div class="flex flex-col max-w-xs md:max-w-md lg:max-w-lg">
+                            <span class="text-xs mb-1 ${type === 'sent' ? 'text-right text-indigo-300' : 'text-left text-gray-400'}">${senderLabel}</span>
+                            <div class="py-2 px-4 rounded-xl shadow-md ${bubbleClass}">
+                                ${text}
+                            </div>
+                        </div>
+                    </div>
+                `;
+            } else {
+                 messageElement.innerHTML = `
+                    <div class="${alignmentClass} w-full">
+                        <div class="py-1 px-3 rounded-lg shadow-md ${bubbleClass}">
+                            ${text}
+                        </div>
+                    </div>
+                `;
+            }
+
+            messagesContainer.appendChild(messageElement);
+            scrollToBottom();
+        }
+
+        // --- 2. LOGIC MÃ HÓA (E2EE) ---
+
+        /**
+         * Tạo khóa RSA công khai/riêng tư
+         */
+        function generateKeyPair() {
+            // Khóa này chỉ dùng để trao đổi Khóa Bí mật AES, không dùng để mã hóa tin nhắn
+            rsaKeyPair = {
+                publicKey: CryptoJS.lib.WordArray.random(16).toString(), // Dùng tạm random string cho demo
+                privateKey: CryptoJS.lib.WordArray.random(16).toString() // Dùng tạm random string cho demo
+            };
+            console.log("Đã tạo cặp Khóa Công khai/Riêng tư RSA giả lập.");
+        }
+
+        /**
+         * Yêu cầu khóa công khai của chính mình để gửi lên server
+         */
+        function requestPublicKey() {
+            // Tạo khóa nếu chưa có
+            if (!rsaKeyPair) {
+                generateKeyPair();
+            }
+            // Gửi Khóa Công khai lên server
+            socket.emit('set_public_key', rsaKeyPair.publicKey);
+        }
+
+        // =================================================================
+        //
+        //    ★★★ LỖI SỬA 1 (Lỗi E2EE): Sửa logic tạo Khóa Bí mật Chung ★★★
+        //
+        //    Chúng ta sắp xếp 2 Khóa CÔNG KHAI lại để đảm bảo cả hai bên
+        //    đều tạo ra cùng một chuỗi 'combinedKey'
+        //
+        // =================================================================
+        /**
+         * Thiết lập Khóa Bí mật Chung (Shared Secret Key) cho cuộc trò chuyện
+         * @param {string} partnerPublicKey Khóa công khai của đối tác
+         * @returns {string} Khóa Bí mật Chung (AES Key)
+         */
+        function establishSharedSecret(partnerPublicKey) {
+            const myPublicKey = rsaKeyPair.publicKey;
+
+            // Sắp xếp hai Khóa CÔNG KHAI để đảm bảo thứ tự nhất quán
+            const keys = [myPublicKey, partnerPublicKey];
+            keys.sort(); // Sắp xếp theo vần
+            
+            // Nối chúng lại và HASH để tạo Khóa Bí mật
+            const combinedKey = keys[0] + keys[1];
+            const sharedSecret = CryptoJS.SHA256(combinedKey).toString().substring(0, 32); // 32 byte key (256 bits)
+            
+            console.log(`Đã tạo Khóa Bí mật Chung (Shared Secret): ${sharedSecret}`);
+            return sharedSecret;
+        }
+
+
+        /**
+         * Mã hóa tin nhắn
+         * @param {string} message Tin nhắn thô
+         * @returns {object} { iv: string, cipher: string }
+         */
+        function encryptMessage(message) {
+            if (!e2eeSharedSecret) {
+                console.error("Lỗi: Chưa thiết lập Khóa Bí mật Chung (e2eeSharedSecret).");
+                return null;
+            }
+
+            try {
+                // Tạo Vector Khởi tạo (IV) ngẫu nhiên
+                const iv = CryptoJS.lib.WordArray.random(16); // 16 bytes = 128 bits
+                
+                // Mã hóa bằng AES-256
+                const encrypted = CryptoJS.AES.encrypt(message, CryptoJS.enc.Utf8.parse(e2eeSharedSecret), {
+                    iv: iv,
+                    mode: CryptoJS.mode.CBC,
+                    padding: CryptoJS.pad.Pkcs7
+                });
+
+                // Trả về đối tượng chứa IV và Ciphertext (để server lưu trữ)
+                return {
+                    iv: iv.toString(CryptoJS.enc.Hex), // Chuyển IV sang hex string
+                    cipher: encrypted.toString()
+                };
+
+            } catch (error) {
+                console.error("Lỗi khi mã hóa tin nhắn:", error);
+                return null;
+            }
+        }
+
+        /**
+         * Giải mã tin nhắn
+         * @param {object} encryptedData { iv: string, cipher: string }
+         * @returns {string | null} Tin nhắn thô (hoặc null nếu lỗi)
+         */
+        function decryptMessage(encryptedData) {
+            if (!e2eeSharedSecret) {
+                console.error("Lỗi: Chưa thiết lập Khóa Bí mật Chung (e2eeSharedSecret).");
+                return null;
+            }
+
+            try {
+                // Phân tích cú pháp IV và Ciphertext
+                const iv = CryptoJS.enc.Hex.parse(encryptedData.iv);
+                const ciphertext = encryptedData.cipher;
+
+                // Giải mã
+                const decrypted = CryptoJS.AES.decrypt(ciphertext, CryptoJS.enc.Utf8.parse(e2eeSharedSecret), {
+                    iv: iv,
+                    mode: CryptoJS.mode.CBC,
+                    padding: CryptoJS.pad.Pkcs7
+                });
+
+                // Chuyển sang Utf8
+                const decryptedString = decrypted.toString(CryptoJS.enc.Utf8);
+                
+                // Nếu giải mã thất bại (khóa sai), nó sẽ trả về chuỗi rỗng
+                if (decryptedString.length === 0) {
+                     console.error("Lỗi giải mã: Khóa sai hoặc dữ liệu hỏng. Kết quả rỗng.");
+                     return "[LỖI GIẢI MÃ]";
+                }
+
+                return decryptedString;
+
+            } catch (error) {
+                // Đây là lỗi phổ biến nếu sai Khóa Bí mật hoặc dữ liệu bị hỏng
+                console.error("Lỗi giải mã. Có thể sai Khóa Bí mật E2EE.", error);
+                return `[LỖI GIẢI MÃ]`;
+            }
+        }
+
+        // --- 3. QUẢN LÝ ỨNG DỤNG VÀ KẾT NỐI SOCKET ---
+
+        // Gắn các sự kiện Socket.io vào ứng dụng
+        socket.on('connect', () => {
+            // Cập nhật User ID sau khi kết nối
+            userId = socket.id;
+            document.getElementById('user-id').textContent = userId;
+            appendMessage(null, `Bạn đã kết nối với ID: ${userId}`, 'system');
+
+            // Yêu cầu khóa công khai và tải lịch sử
+            requestPublicKey();
+            // Sau khi kết nối, yêu cầu danh sách người dùng
+            socket.emit('request_user_list');
+        });
+
+        socket.on('disconnect', () => {
+            appendMessage(null, 'Kết nối bị ngắt. Vui lòng thử tải lại trang.', 'system');
+            document.getElementById('user-id').textContent = '... Disconnected';
+        });
+
+        // Nhận danh sách người dùng đang hoạt động
+        socket.on('user_list', (users) => {
+            const activeUsersList = document.getElementById('active-users-list');
+            activeUsersList.innerHTML = ''; // Xóa danh sách cũ
+
+            // Lọc bỏ chính mình và hiển thị những người dùng khác
+            const otherUsers = users.filter(id => id !== userId);
+
+            if (otherUsers.length === 0) {
+                activeUsersList.innerHTML = '<p class="text-gray-500 text-sm p-4">Không có người dùng nào khác đang hoạt động.</p>';
+                return;
+            }
+
+            otherUsers.forEach(id => {
+                const userElement = document.createElement('div');
+                userElement.className = 'sidebar-user p-3 rounded-md cursor-pointer transition duration-150 ease-in-out text-sm font-medium';
+                userElement.textContent = `User ID: ${id}`;
+                userElement.setAttribute('data-user-id', id);
+                userElement.onclick = () => selectUser(id);
+                activeUsersList.appendChild(userElement);
+
+                // Đánh dấu người dùng đang chat
+                if (id === currentChatPartnerId) {
+                    userElement.classList.add('bg-indigo-600', 'text-white');
+                } else {
+                    userElement.classList.add('text-indigo-200');
+                }
+            });
+        });
+
+        // Xử lý khi người dùng khác kết nối hoặc ngắt kết nối
+        socket.on('user_connected', (id) => {
+            appendMessage(null, `Người dùng ${id} đã tham gia.`, 'system');
+            socket.emit('request_user_list');
+        });
+
+        socket.on('user_disconnected', (id) => {
+            appendMessage(null, `Người dùng ${id} đã rời đi.`, 'system');
+            socket.emit('request_user_list');
+
+            if (id === currentChatPartnerId) {
+                currentChatPartnerId = null;
+                document.getElementById('current-chat-partner').textContent = 'Chọn Người Dùng';
+                document.getElementById('message-input-form').classList.add('hidden');
+                document.getElementById('e2ee-status').textContent = 'CHƯA MÃ HÓA';
+                document.getElementById('e2ee-status').classList.remove('bg-green-600');
+                document.getElementById('e2ee-status').classList.add('bg-red-600');
+                appendMessage(null, 'Người dùng này đã ngắt kết nối. Vui lòng chọn người dùng khác.', 'system');
+            }
+        });
+
+        /**
+         * Xử lý khi người dùng nhấp vào một đối tác chat
+         * @param {string} partnerId ID của người dùng được chọn
+         */
+        function selectUser(partnerId) {
+            if (partnerId === currentChatPartnerId) return;
+
+            // Đặt lại giao diện
+            currentChatPartnerId = partnerId;
+            messagesContainer.innerHTML = ''; // Xóa tin nhắn cũ
+            document.getElementById('current-chat-partner').textContent = partnerId;
+            document.getElementById('message-input-form').classList.add('hidden');
+            document.getElementById('e2ee-status').textContent = 'ĐANG THIẾT LẬP...';
+            document.getElementById('e2ee-status').classList.remove('bg-green-600', 'bg-red-600');
+            document.getElementById('e2ee-status').classList.add('bg-yellow-600');
+            socket.emit('request_user_list'); // Cập nhật màu sidebar
+
+            // BƯỚC 1: Yêu cầu Khóa Công khai của đối tác
+            appendMessage(null, `Đang yêu cầu Khóa Công khai E2EE từ ${partnerId}...`, 'system');
+            socket.emit('request_partner_public_key', partnerId);
+        }
+
+        /**
+         * Xử lý tin nhắn nhận được (chưa giải mã)
+         * @param {object} messageData Dữ liệu tin nhắn từ server/DB
+         */
+        function handleReceivedMessage(messageData) {
+            const senderId = messageData.sender;
+            const receiverId = messageData.receiver;
+            const isSentByMe = senderId === userId;
+            const partner = isSentByMe ? receiverId : senderId;
+
+            // Nếu tin nhắn không dành cho cuộc trò chuyện hiện tại, bỏ qua
+            if (partner !== currentChatPartnerId) {
+                // Trong ứng dụng thực tế, bạn sẽ lưu nó vào bộ nhớ đệm
+                console.log(`Nhận tin nhắn E2EE cho ${partner} nhưng đang chat với ${currentChatPartnerId}. Bỏ qua.`);
+                return;
+            }
+
+            // Giải mã tin nhắn
+            let decryptedText = decryptMessage(JSON.parse(messageData.encrypted_text));
+
+            // Hiển thị
+            const type = isSentByMe ? 'sent' : 'received';
+            appendMessage(senderId, decryptedText, type);
+        }
+
+        // --- 4. CÁC SỰ KIỆN TỪ SERVER (SOCKET.ON) ---
+
+        // Nhận Khóa Công khai của Đối tác
+        socket.on('partner_public_key', (data) => {
+            const { partnerId, publicKey } = data;
+
+            if (partnerId === currentChatPartnerId) {
+                // BƯỚC 2: Thiết lập Khóa Bí mật Chung (Đã sửa logic)
+                e2eeSharedSecret = establishSharedSecret(publicKey);
+
+                // BƯỚC 3: Cập nhật giao diện và tải lịch sử
+                appendMessage(null, `Đã thiết lập kết nối E2EE với ${partnerId}.`, 'system');
+
+                document.getElementById('e2ee-status').textContent = 'ĐÃ MÃ HÓA';
+                document.getElementById('e2ee-status').classList.remove('bg-red-600', 'bg-yellow-600');
+                document.getElementById('e2ee-status').classList.add('bg-green-600');
+                document.getElementById('message-input-form').classList.remove('hidden');
+
+                // Yêu cầu tải lịch sử chat sau khi đã có khóa giải mã
+                appendMessage(null, `Đang tải lịch sử với ${partnerId}...`, 'system');
+                socket.emit('request_history', partnerId);
+            }
+        });
+
+        // Nhận lịch sử tin nhắn
+        socket.on('chat_history', (messages) => {
+            if (messages.length > 0) {
+                messages.forEach(handleReceivedMessage);
+                appendMessage(null, 'Lịch sử đã được tải.', 'system');
+            } else {
+                appendMessage(null, 'Chưa có tin nhắn nào trong cuộc trò chuyện này.', 'system');
+            }
+        });
+
+        // Nhận tin nhắn mới (cho cuộc trò chuyện hiện tại)
+        socket.on('new_message', (messageData) => {
+            handleReceivedMessage(messageData);
+        });
+
+
+        // --- 5. GỬI TIN NHẮN (FORM SUBMIT) ---
+
+        document.getElementById('message-input-form').addEventListener('submit', function(e) {
+            e.preventDefault(); // Ngăn form tải lại trang
+            const input = document.getElementById('message-input');
+            const messageText = input.value.trim();
+
+            if (messageText && currentChatPartnerId && e2eeSharedSecret) {
+                // BƯỚC 1: Mã hóa tin nhắn
+                const encryptedData = encryptMessage(messageText);
+
+                if (encryptedData) {
+                    // BƯỚC 2: Tạo đối tượng tin nhắn
+                    const messagePayload = {
+                        receiverId: currentChatPartnerId,
+                        encrypted_text: JSON.stringify(encryptedData),
+                        // Server sẽ tự thêm senderId, timestamp
+                    };
+
+                    // BƯỚC 3: Gửi tin nhắn đã mã hóa lên server
+                    socket.emit('send_message', messagePayload);
+                    
+                    // =================================================================
+                    //
+                    //    ★★★ LỖI SỬA 2 (Lỗi nhân đôi): Đã XÓA dòng sau ★★★
+                    //
+                    //    handleReceivedMessage({ ... });
+                    //
+                    //    Chúng ta sẽ dựa vào 'new_message' từ server để hiển thị
+                    //
+                    // =================================================================
+
+                    input.value = ''; // Xóa input
+                }
+            } else if (!currentChatPartnerId) {
+                 appendMessage(null, 'Vui lòng chọn người dùng để chat trước.', 'system');
+            }
+        });
+
+        // Đảm bảo tạo key ngay khi tải trang
+        window.onload = function() {
+            generateKeyPair();
+            scrollToBottom();
+        };
+
+    </script>
+</body>
+</html>
+
